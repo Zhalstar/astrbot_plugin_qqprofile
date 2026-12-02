@@ -1,5 +1,7 @@
+from inspect import signature
+
 import astrbot.api.message_components as Comp
-from astrbot.api import logger
+from astrbot.api import logger, sp
 from astrbot.api.event import filter
 from astrbot.api.star import Context, Star
 from astrbot.core.config.astrbot_config import AstrBotConfig
@@ -23,29 +25,41 @@ class QQProfilePlugin(Star):
         self.avatar_dir.mkdir(parents=True, exist_ok=True)
 
     async def get_curr_persona_id(self, event: AstrMessageEvent) -> str | None:
-        """获取当前会话的人格ID"""
+        """Resolve the persona used by the current session.
+
+        Args:
+            event: Incoming event identifying the session and platform.
+
+        Returns:
+            The effective persona ID, or None when no persona is active.
+        """
         umo = event.unified_msg_origin
-        cid = await self.context.conversation_manager.get_curr_conversation_id(umo)
-        if not cid:
-            return
-        conversation = await self.context.conversation_manager.get_conversation(
-            unified_msg_origin=umo,
-            conversation_id=cid,
-            create_if_not_exists=True,
-        )
-        if (
-            conversation
-            and conversation.persona_id
-            and conversation.persona_id != "[%None]"
-        ):
-            return conversation.persona_id
-
-        # 兜底
-        if persona_v3 := self.context.persona_manager.selected_default_persona_v3:
-            persona_id = persona_v3.get("name")
-
-            if persona_id and persona_id != "[%None]":
-                return persona_id
+        platform_name = event.get_platform_name()
+        manager = self.context.persona_manager
+        resolve_persona = manager.resolve_selected_persona
+        if "conversation_persona_id" in signature(resolve_persona).parameters:
+            conversations = self.context.conversation_manager
+            cid = await conversations.get_curr_conversation_id(umo)
+            conversation = (
+                await conversations.get_conversation(umo, cid) if cid else None
+            )
+            persona_id, persona, _, _ = await resolve_persona(
+                umo=umo,
+                platform_name=platform_name,
+                conversation_persona_id=conversation.persona_id
+                if conversation
+                else None,
+                provider_settings=self.context.get_config(umo).get(
+                    "provider_settings", {}
+                ),
+            )
+            if not persona and persona_id != "[%None]":
+                persona = manager.get_persona_v3_by_id(persona_id)
+        else:
+            persona_id, persona, _ = await resolve_persona(
+                umo=umo, platform_name=platform_name
+            )
+        return persona_id if persona and persona_id != "[%None]" else None
 
     @filter.permission_type(PermissionType.ADMIN)
     @filter.llm_tool(name="qqprofile_set_avatar")
@@ -181,7 +195,7 @@ class QQProfilePlugin(Star):
     async def change_persona(
         self, event: AiocqhttpMessageEvent, persona_id: str | None = None
     ):
-        """Switch the current conversation to a persona.
+        """Switch the current session to a persona.
 
         Args:
             persona_id(string): The name of the persona to switch to.
@@ -190,32 +204,46 @@ class QQProfilePlugin(Star):
             yield event.plain_result("仅管理员可以切换人格")
             return
 
-        # 确定目标人格ID
         if persona_id:
-            target_persona = next(
-                (
-                    p
-                    for p in self.context.provider_manager.personas
-                    if p["name"] == persona_id
-                ),
-                None,
-            )
-            if not target_persona:
+            if not any(
+                persona["name"] == persona_id
+                for persona in self.context.persona_manager.personas_v3
+            ):
                 yield event.plain_result(f"【{persona_id}】人格不存在")
                 return
-            target_persona_id = target_persona["name"]
+            target_persona_id = persona_id
         else:
             target_persona_id = await self.get_curr_persona_id(event)
             if not target_persona_id:
                 return
 
-        # 切换人格
-        await self.context.conversation_manager.update_conversation_persona_id(
-            event.unified_msg_origin, target_persona_id
-        )
+        umo = event.unified_msg_origin
+        conversations = self.context.conversation_manager
+        resolve_persona = self.context.persona_manager.resolve_selected_persona
+        if "conversation_persona_id" in signature(resolve_persona).parameters:
+            # On older releases a session rule takes precedence over the conversation.
+            rule = await sp.get_async(
+                scope="umo", scope_id=umo, key="session_service_config", default={}
+            )
+            forced_persona_id = (rule or {}).get("persona_id")
+            if forced_persona_id and forced_persona_id != target_persona_id:
+                yield event.plain_result("此会话的人格由会话规则指定，请先修改会话规则")
+                return
+
+            if cid := await conversations.get_curr_conversation_id(umo):
+                await conversations.update_conversation(
+                    unified_msg_origin=umo,
+                    conversation_id=cid,
+                    persona_id=target_persona_id,
+                )
+            else:
+                await conversations.new_conversation(umo, persona_id=target_persona_id)
+        else:
+            await conversations.update_conversation(
+                unified_msg_origin=umo, persona_id=target_persona_id
+            )
         yield event.plain_result(f"已切换人格【{target_persona_id}】")
 
-        # 同步昵称和头像（如果配置允许）
         if self.conf["sync_name"]:
             await self.sync_nickname_and_avatar(event, target_persona_id)
 
@@ -230,7 +258,7 @@ class QQProfilePlugin(Star):
             yield event.plain_result("仅管理员可以查看人格列表")
             return
         msg = ""
-        for persona in self.context.provider_manager.personas:
+        for persona in self.context.persona_manager.personas_v3:
             msg += f"\n\n【{persona['name']}】:\n{persona['prompt']}"
         yield event.plain_result(msg.strip())
         return
